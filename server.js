@@ -28,9 +28,9 @@ const NOWPAYMENTS_API_KEY = process.env.NOWPAYMENTS_API_KEY;
 const NOWPAYMENTS_IPN_SECRET = process.env.NOWPAYMENTS_IPN_SECRET;
 const NOWPAYMENTS_API_URL = "https://api.nowpayments.io/v1";
 
-// Google Apps Script Web App URL ending in /exec (Updated to active deployment endpoint).
+// Google Apps Script Web App URL ending in /exec (Updated to Version 22 active deployment endpoint).
 const GOOGLE_APPS_SCRIPT_URL =
-  "https://script.google.com/macros/s/AKfycbwkVAKCKNj-PQNCIN4utpdtpZleCIuyAKwez6KOpmB36pgTWDDmkhgh_vPBBcPosTSCNQ/exec";
+  "https://script.google.com/macros/s/AKfycbwL3HYh65SIOzjixO4CxIK7yCfP4gZHKUX7aYb9_LjQeHSRg6mZj3jSUS9yYsm2U07L7w/exec";
 
 // Shared secret matching Script Properties GOOGLE_SHEETS_SHARED_SECRET1
 const GOOGLE_SHEETS_SHARED_SECRET =
