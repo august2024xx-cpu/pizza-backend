@@ -360,10 +360,11 @@ async function recordVerifiedSale({
 
 
 /* =========================================================
-   IN-MEMORY ORDER LOCK
+   IN-MEMORY ORDER LOCK & INVOICE CACHE
    ========================================================= */
 
 const processedOrders = new Map();
+const pendingInvoices = new Map();
 
 
 /* =========================================================
@@ -384,7 +385,8 @@ app.get(
         routes: [
           "/api/verify-usdc-order",
           "/api/create-nowpayments-invoice",
-          "/api/nowpayments-ipn"
+          "/api/nowpayments-ipn",
+          "/api/paypal-order"
         ]
       });
     } catch (error) {
@@ -638,6 +640,13 @@ app.post(
       }
 
       const safeAffiliateId = isValidAddress(affiliateId) ? normalizeAddress(affiliateId) : "";
+      const orderId = `PZZC-${crypto.randomUUID()}`;
+
+      pendingInvoices.set(orderId, {
+        buyerPolygonAddress: normalizeAddress(polygonAddress),
+        buyerEmail: email,
+        affiliateId: safeAffiliateId
+      });
 
       // Call NOWPayments API to create a flexible multi-currency invoice (omitting pay_currency)
       const response = await fetch(`${NOWPAYMENTS_API_URL}/invoice`, {
@@ -650,7 +659,7 @@ app.post(
           price_amount: amount,
           price_currency: "usd",
           ipn_callback_url: "https://pizza-backend-8if7.onrender.com/api/nowpayments-ipn",
-          order_id: `PZZC-${crypto.randomUUID()}`,
+          order_id: orderId,
           order_description: `Wallet: ${normalizeAddress(polygonAddress)} | Email: ${email} | Affiliate ID: ${safeAffiliateId}`
         })
       });
@@ -697,17 +706,18 @@ app.post(
         return res.status(200).json({ success: true, message: "IPN received, waiting for finish." });
       }
 
-      let buyerPolygonAddress = null;
-      let buyerEmail = null;
-      let affiliateId = "";
+      const cachedInvoice = ipnData.order_id ? pendingInvoices.get(String(ipnData.order_id)) : null;
+      let buyerPolygonAddress = cachedInvoice ? cachedInvoice.buyerPolygonAddress : null;
+      let buyerEmail = cachedInvoice ? cachedInvoice.buyerEmail : null;
+      let affiliateId = cachedInvoice ? cachedInvoice.affiliateId : "";
 
       try {
         const walletMatch = orderDescription.match(/Wallet:\s*(0x[a-fA-F0-9]{40})/);
         const emailMatch = orderDescription.match(/Email:\s*([^\s|]+)/);
         const affiliateMatch = orderDescription.match(/Affiliate ID:\s*(0x[a-fA-F0-9]{40})/i);
-        if (walletMatch) buyerPolygonAddress = walletMatch[1];
-        if (emailMatch) buyerEmail = emailMatch[1];
-        if (affiliateMatch && isValidAddress(affiliateMatch[1])) affiliateId = normalizeAddress(affiliateMatch[1]);
+        if (!buyerPolygonAddress && walletMatch) buyerPolygonAddress = walletMatch[1];
+        if (!buyerEmail && emailMatch) buyerEmail = emailMatch[1];
+        if (!affiliateId && affiliateMatch && isValidAddress(affiliateMatch[1])) affiliateId = normalizeAddress(affiliateMatch[1]);
       } catch (err) {
         console.error("Metadata parse error:", err);
       }
@@ -779,6 +789,100 @@ app.post(
     } catch (error) {
       console.error("IPN Error:", error);
       return res.status(500).json({ success: false, error: error.message || "IPN failed." });
+    }
+  }
+);
+
+
+/* =========================================================
+   ROUTE 3: PAYPAL VERIFIED ORDER (/api/paypal-order)
+   ========================================================= */
+
+app.post(
+  "/api/paypal-order",
+  async (req, res) => {
+    try {
+      checkEnvironment();
+
+      const {
+        transactionId,
+        buyerEmail,
+        polygonAddress,
+        saleAmount,
+        currency = "USD",
+        pzzcAmount,
+        affiliateId,
+        sharedSecret
+      } = req.body;
+
+      if (sharedSecret !== GOOGLE_SHEETS_SHARED_SECRET) {
+        return res.status(401).json({ success: false, error: "Unauthorized request." });
+      }
+
+      if (!transactionId || !isValidEmail(buyerEmail) || !isValidAddress(polygonAddress)) {
+        return res.status(400).json({ success: false, error: "Missing or invalid PayPal order details." });
+      }
+
+      const amount = Number(saleAmount);
+      const tokensToSend = String(pzzcAmount || saleAmount);
+      if (!Number.isFinite(amount) || amount <= 0) {
+        return res.status(400).json({ success: false, error: "Invalid sale amount." });
+      }
+
+      const existingOrder = processedOrders.get(String(transactionId));
+      if (existingOrder) {
+        return res.status(200).json({
+          success: true,
+          message: "PayPal order already processed.",
+          pzzcTxHash: existingOrder.pzzcTxHash
+        });
+      }
+
+      const distributionWallet = getDistributionWallet();
+      const buyerAddress = normalizeAddress(polygonAddress);
+
+      const pzzcContract = new ethers.Contract(process.env.STMP_PZZC, ERC20_ABI, distributionWallet);
+      const pzzcDecimals = await pzzcContract.decimals();
+      const pzzcUnits = ethers.parseUnits(tokensToSend, pzzcDecimals);
+
+      const pzzcTransferTx = await pzzcContract.transfer(buyerAddress, pzzcUnits);
+      const pzzcReceipt = await pzzcTransferTx.wait();
+      if (!pzzcReceipt || pzzcReceipt.status !== 1) {
+        throw new Error("PZZC transfer failed for PayPal order.");
+      }
+
+      processedOrders.set(String(transactionId), {
+        success: true,
+        pzzcTxHash: pzzcTransferTx.hash,
+        paymentMethod: `PayPal (${currency})`,
+        saleAmount: amount
+      });
+
+      await recordVerifiedSale({
+        orderId: String(transactionId),
+        paymentMethod: `PayPal (${currency})`,
+        affiliateId,
+        saleAmount: amount,
+        buyerEmail,
+        buyerWallet: "",
+        buyerReceiveWallet: buyerAddress,
+        mainSellerWallet: MERCHANT_WALLET,
+        sellerWallet: isValidAddress(affiliateId) ? normalizeAddress(affiliateId) : MERCHANT_WALLET,
+        txHash: String(transactionId),
+        pzzcTxHash: pzzcTransferTx.hash,
+        pzzcSent: tokensToSend,
+        saleStatus: "approved",
+        paymentStatus: "PAID"
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "PayPal order fulfilled and recorded to Sheets.",
+        pzzcTxHash: pzzcTransferTx.hash
+      });
+    } catch (error) {
+      console.error("PayPal Order Error:", error);
+      return res.status(500).json({ success: false, error: error.message || "PayPal order failed." });
     }
   }
 );
